@@ -14,6 +14,8 @@ README_THEME = "transparent"
 README_LOCALE = "en"
 README_INCLUDE_ALL_COMMITS = "true"
 README_LANGS_COUNT = "8"
+STATIC_FALLBACK_BRANCHES = "svg-cards,main,master"
+STATIC_FALLBACK_DIR = "profile-cards"
 
 # Persistent L2 SVG cache across Cloudflare edge locations (recommended for multi-user instances).
 [[kv_namespaces]]
