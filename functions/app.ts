@@ -60,16 +60,29 @@ export const app = new OpenAPIHono<{ Bindings: Bindings }>({
 });
 
 app.onError((err, c) => {
-  if (c.req.path.startsWith("/api/status") || c.req.path.startsWith("/doc")) {
+  if (
+    c.req.path.startsWith("/api/status") ||
+    c.req.path.startsWith("/doc") ||
+    c.req.path.startsWith("/health")
+  ) {
     return c.json({ error: err.message }, 500);
   }
+  const query = c.req.query();
   const svg = renderError({
     message: err.message || "An unexpected error occurred",
     secondaryMessage: "Please try again later or check your request",
+    renderOptions: {
+      title_color: query.title_color,
+      text_color: query.text_color,
+      bg_color: query.bg_color,
+      border_color: query.border_color,
+      theme: query.theme,
+    },
   });
-  return c.body(svg, 500, {
+  return c.body(svg, 200, {
     "Content-Type": "image/svg+xml; charset=utf-8",
     "Cache-Control": "no-cache, no-store, must-revalidate",
+    "X-Content-Type-Options": "nosniff",
   });
 });
 // SVG response schema representation
