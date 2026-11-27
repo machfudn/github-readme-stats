@@ -1,6 +1,7 @@
 // @ts-check
 
 import axios from "axios";
+import { getEnv } from "./envs.js";
 
 /**
  * Send GraphQL request to GitHub API.
@@ -10,9 +11,11 @@ import axios from "axios";
  * @returns {Promise<any>} Request response.
  */
 const request = (data, headers) => {
+  const timeout = Number(getEnv("HTTP_TIMEOUT_MS")) || 5500;
   return axios({
     url: "https://api.github.com/graphql",
     method: "post",
+    timeout,
     headers: {
       "User-Agent": "github-readme-stats",
       ...headers,

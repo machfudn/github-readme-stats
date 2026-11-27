@@ -269,32 +269,94 @@ export const fetchStreak = async (
     contributions,
   );
 
-  if (yearsToFetch.length > 0) {
-    const pastResponses = await Promise.all(
-      yearsToFetch.map((year) =>
-        (
-          retryer(fetcher, {
-            login: username,
-            from: `${year}-01-01T00:00:00Z`,
-            to: `${year}-12-31T23:59:59Z`,
-            query: GRAPHQL_YEAR_QUERY,
-          }) as Promise<GraphQLStreakResponse>
-        ).catch((err: unknown) => {
-          const message = err instanceof Error ? err.message : String(err);
-          logger.error(
-            `Failed to fetch contributions for year ${year}: ${message}`,
-          );
-          return null;
-        }),
-      ),
-    );
+  if (yearsToFetch.length === 1) {
+    const year = yearsToFetch[0];
+    try {
+      const pastRes = (await retryer(fetcher, {
+        login: username,
+        from: `${year}-01-01T00:00:00Z`,
+        to: `${year}-12-31T23:59:59Z`,
+        query: GRAPHQL_YEAR_QUERY,
+      })) as GraphQLStreakResponse;
 
-    for (const pastRes of pastResponses) {
       collectCalendarDays(
         pastRes?.data?.data?.user?.contributionsCollection?.contributionCalendar
           ?.weeks,
         contributions,
       );
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : String(err);
+      logger.error(
+        `Failed to fetch contributions for year ${year}: ${message}`,
+      );
+    }
+  } else if (yearsToFetch.length > 1) {
+    const BATCH_SIZE = 4;
+    const chunks: number[][] = [];
+    for (let i = 0; i < yearsToFetch.length; i += BATCH_SIZE) {
+      chunks.push(yearsToFetch.slice(i, i + BATCH_SIZE));
+    }
+
+    const pastResponses = await Promise.all(
+      chunks.map((chunk) => {
+        const aliasFields = chunk
+          .map(
+            (year, idx) => `
+              y${idx}: contributionsCollection(from: "${year}-01-01T00:00:00Z", to: "${year}-12-31T23:59:59Z") {
+                contributionCalendar {
+                  weeks {
+                    contributionDays {
+                      contributionCount
+                      date
+                    }
+                  }
+                }
+              }`,
+          )
+          .join("\n");
+        const batchedQuery = `
+          query userYearsBatch($login: String!) {
+            user(login: $login) {
+              ${aliasFields}
+            }
+          }
+        `;
+        return (
+          retryer(fetcher, {
+            login: username,
+            query: batchedQuery,
+          }) as Promise<{
+            data?: {
+              data?: {
+                user?: Record<
+                  string,
+                  { contributionCalendar?: { weeks?: ContributionWeek[] } }
+                > | null;
+              };
+            };
+          }>
+        ).catch((err: unknown) => {
+          const message = err instanceof Error ? err.message : String(err);
+          logger.error(
+            `Failed to fetch contributions for years [${chunk.join(",")}]: ${message}`,
+          );
+          return null;
+        });
+      }),
+    );
+
+    for (const pastRes of pastResponses) {
+      const userObj = pastRes?.data?.data?.user;
+      if (!userObj) continue;
+      const collections = Object.values(userObj) as Array<{
+        contributionCalendar?: { weeks?: ContributionWeek[] };
+      }>;
+      for (const collection of collections) {
+        collectCalendarDays(
+          collection?.contributionCalendar?.weeks,
+          contributions,
+        );
+      }
     }
   }
 

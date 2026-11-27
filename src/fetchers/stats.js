@@ -165,9 +165,11 @@ const statsFetcher = async ({
  * @see https://developer.github.com/v3/search/#search-commits
  */
 const fetchTotalCommits = (variables, token) => {
+  const timeout = Number(getEnv("HTTP_TIMEOUT_MS")) || 4500;
   return axios({
     method: "get",
     url: `https://api.github.com/search/commits?q=author:${variables.login}`,
+    timeout,
     headers: {
       "Content-Type": "application/json",
       Accept: "application/vnd.github.cloak-preview",
@@ -200,14 +202,19 @@ const totalCommitsFetcher = async (username) => {
     throw new Error(err);
   }
 
-  const totalCount = res.data.total_count;
-  if (!totalCount || isNaN(totalCount)) {
+  const totalCount = res?.data?.total_count;
+  if (
+    totalCount === undefined ||
+    totalCount === null ||
+    typeof totalCount === "boolean" ||
+    Number.isNaN(Number(totalCount))
+  ) {
     throw new CustomError(
       "Could not fetch total commits.",
       CustomError.GITHUB_REST_API_ERROR,
     );
   }
-  return totalCount;
+  return Number(totalCount);
 };
 
 /**
@@ -219,7 +226,7 @@ const totalCommitsFetcher = async (username) => {
  * @param {boolean} include_merged_pull_requests Include merged pull requests.
  * @param {boolean} include_discussions Include discussions.
  * @param {boolean} include_discussions_answers Include discussions answers.
- * @param {number|undefined} commits_year Year to count total commits
+ * @param {number=} commits_year Year to count total commits
  * @returns {Promise<import("./types").StatsData>} Stats data.
  */
 const fetchStats = async (
@@ -250,13 +257,33 @@ const fetchStats = async (
     rank: { level: "C", percentile: 100 },
   };
 
-  let res = await statsFetcher({
+  if (include_all_commits && !githubUsernameRegex.test(username)) {
+    logger.log("Invalid username provided.");
+    throw new Error("Invalid username provided.");
+  }
+
+  const statsPromise = statsFetcher({
     username,
     includeMergedPullRequests: include_merged_pull_requests,
     includeDiscussions: include_discussions,
     includeDiscussionsAnswers: include_discussions_answers,
     startTime: commits_year ? `${commits_year}-01-01T00:00:00Z` : undefined,
   });
+
+  const commitsPromise = include_all_commits
+    ? totalCommitsFetcher(username)
+    : Promise.resolve(null);
+
+  const [statsResult, commitsResult] = await Promise.allSettled([
+    statsPromise,
+    commitsPromise,
+  ]);
+
+  if (statsResult.status === "rejected") {
+    throw statsResult.reason;
+  }
+
+  let res = statsResult.value;
 
   // Catch GraphQL errors.
   if (res.data.errors) {
@@ -290,9 +317,12 @@ const fetchStats = async (
 
   stats.name = user.name || user.login;
 
-  // if include_all_commits, fetch all commits using the REST API.
+  // if include_all_commits, use parallel REST /search/commits result.
   if (include_all_commits) {
-    stats.totalCommits = await totalCommitsFetcher(username);
+    if (commitsResult.status === "rejected") {
+      throw commitsResult.reason;
+    }
+    stats.totalCommits = /** @type {number} */ (commitsResult.value);
   } else {
     stats.totalCommits = user.commits.totalCommitContributions;
   }
