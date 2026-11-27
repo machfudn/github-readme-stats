@@ -1,8 +1,14 @@
 import type { Context } from "hono";
+// @ts-ignore
+import { getCardColors } from "../src/common/color.js";
 import type { Bindings } from "../src/types/env.ts";
 
 const DEFAULT_STALE_TTL_SECONDS = 7 * 24 * 60 * 60; // 7 days
 const FALLBACK_CACHE_SECONDS = 300; // 5 minutes for stale/degraded fallback
+const DEFAULT_STATIC_FALLBACK_BRANCHES = ["svg-cards", "main", "master"];
+const DEFAULT_STATIC_FALLBACK_DIR = "profile-cards";
+const DEFAULT_STATIC_FALLBACK_TIMEOUT_MS = 2500;
+const MAX_STATIC_FALLBACK_CANDIDATES = 12;
 const HEADER_CACHED_AT = "X-GRS-Cached-At";
 const HEADER_FRESH_TTL = "X-GRS-Fresh-TTL";
 
@@ -16,6 +22,7 @@ export type EdgeCacheOptions = {
   kv?: KVNamespace;
   now?: () => number;
   waitUntil?: (promise: Promise<unknown>) => void;
+  fetcher?: typeof fetch;
 };
 
 type KvStoredSvg = {
@@ -33,6 +40,19 @@ const CARD_PATHS = new Set([
   "/api/streak",
   "/api/gist",
   "/api/wakatime",
+]);
+
+const CARD_STATIC_SLUGS: Record<string, string> = {
+  "/api": "stats",
+  "/api/top-langs": "top-langs",
+  "/api/streak": "streak",
+  "/api/wakatime": "wakatime",
+};
+
+const STATIC_FALLBACK_QUERY_KEYS = new Set([
+  "fallback_repo",
+  "fallback_branch",
+  "fallback_dir",
 ]);
 
 export function normalizeCardPath(pathname: string): string {
@@ -53,6 +73,7 @@ export function buildNormalizedCacheQuery(
   const params = new URLSearchParams();
   const keys = Object.keys(query).sort();
   for (const key of keys) {
+    if (STATIC_FALLBACK_QUERY_KEYS.has(key)) continue;
     const raw = query[key];
     if (raw === undefined || raw === null || raw === "") continue;
     if (Array.isArray(raw)) {
@@ -279,6 +300,226 @@ async function readStaleBackup({
   return null;
 }
 
+function firstQueryString(value: unknown): string {
+  if (Array.isArray(value)) {
+    return typeof value[0] === "string" ? value[0].trim() : "";
+  }
+  return typeof value === "string" ? value.trim() : "";
+}
+
+function isValidGitHubRepo(repo: string): boolean {
+  return (
+    /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo) && !repo.includes("..")
+  );
+}
+
+function isValidGitSegment(segment: string): boolean {
+  if (!/^[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)*$/.test(segment)) {
+    return false;
+  }
+  return !segment.split("/").some((part) => part === "." || part === "..");
+}
+
+function normalizeFallbackDir(rawDir: string): string | null {
+  const trimmed = rawDir.trim().replace(/^\/+|\/+$/g, "");
+  if (trimmed === "" || trimmed === ".") {
+    return "";
+  }
+  return isValidGitSegment(trimmed) ? trimmed : null;
+}
+
+function parseHexLuminance(hexColor: string): number | null {
+  const clean = hexColor.replace(/^#/, "");
+  let rgbHex = clean;
+  if (clean.length === 3 || clean.length === 4) {
+    if (clean.length === 4 && clean[3].toLowerCase() === "0") {
+      return null;
+    }
+    rgbHex = clean
+      .slice(0, 3)
+      .split("")
+      .map((ch) => ch + ch)
+      .join("");
+  } else if (clean.length === 8) {
+    if (clean.slice(6, 8).toLowerCase() === "00") {
+      return null;
+    }
+    rgbHex = clean.slice(0, 6);
+  } else if (clean.length !== 6) {
+    return null;
+  }
+
+  const r = parseInt(rgbHex.slice(0, 2), 16);
+  const g = parseInt(rgbHex.slice(2, 4), 16);
+  const b = parseInt(rgbHex.slice(4, 6), 16);
+  if ([r, g, b].some(Number.isNaN)) return null;
+  return (0.299 * r + 0.587 * g + 0.114 * b) / 255;
+}
+
+function resolveThemePolarity(themeName: string): "dark" | "light" {
+  try {
+    const colors = getCardColors({ theme: themeName || "default" });
+    const bgHex = Array.isArray(colors.bgColor)
+      ? colors.bgColor[1] || ""
+      : colors.bgColor;
+    const bgLum = parseHexLuminance(bgHex);
+    if (bgLum !== null) {
+      return bgLum < 0.5 ? "dark" : "light";
+    }
+    // Transparent backgrounds rely on text luminance (dark text implies light mode)
+    const textLum = parseHexLuminance(colors.textColor);
+    if (textLum !== null) {
+      return textLum >= 0.5 ? "dark" : "light";
+    }
+  } catch {
+    // Fall back to light polarity if color lookup fails
+  }
+  return "light";
+}
+
+function parseCommaList(value: string): string[] {
+  return value
+    .split(",")
+    .map((item) => item.trim())
+    .filter(Boolean);
+}
+
+/**
+ * Build candidate raw.githubusercontent.com URLs for static SVG fallback,
+ * supporting both default branches (main/master) and custom external branches/folders.
+ */
+export function buildStaticFallbackUrls({
+  pathname,
+  query,
+  env,
+}: {
+  pathname: string;
+  query: Record<string, unknown>;
+  env?: Bindings;
+}): string[] {
+  const canonicalPath = normalizeCardPath(pathname);
+  const cardSlug = CARD_STATIC_SLUGS[canonicalPath];
+  if (!cardSlug) return [];
+
+  const username =
+    firstQueryString(query.username) || firstQueryString(query.user);
+  const requestedRepo =
+    firstQueryString(query.fallback_repo) ||
+    (env?.STATIC_FALLBACK_REPO || "").trim() ||
+    (username ? `${username}/${username}` : "");
+  if (!requestedRepo || !isValidGitHubRepo(requestedRepo)) {
+    return [];
+  }
+
+  const explicitBranch = firstQueryString(query.fallback_branch);
+  const rawBranches = explicitBranch
+    ? [explicitBranch]
+    : env?.STATIC_FALLBACK_BRANCHES
+      ? parseCommaList(env.STATIC_FALLBACK_BRANCHES)
+      : DEFAULT_STATIC_FALLBACK_BRANCHES;
+  const branches = Array.from(new Set(rawBranches)).filter(isValidGitSegment);
+  if (branches.length === 0) return [];
+
+  const rawDirInput =
+    query.fallback_dir !== undefined
+      ? firstQueryString(query.fallback_dir)
+      : env?.STATIC_FALLBACK_DIR !== undefined
+        ? env.STATIC_FALLBACK_DIR
+        : DEFAULT_STATIC_FALLBACK_DIR;
+  const rawDirs = rawDirInput.includes(",")
+    ? parseCommaList(rawDirInput)
+    : [rawDirInput];
+  const dirs = Array.from(
+    new Set(
+      rawDirs.map(normalizeFallbackDir).filter((d): d is string => d !== null),
+    ),
+  );
+  if (dirs.length === 0) return [];
+
+  const theme = firstQueryString(query.theme);
+  const polarity = resolveThemePolarity(theme);
+  const fileCandidates: string[] = [];
+  if (theme && /^[A-Za-z0-9_-]+$/.test(theme)) {
+    fileCandidates.push(`${cardSlug}-${theme.toLowerCase()}.svg`);
+  }
+  fileCandidates.push(`${cardSlug}-${polarity}.svg`);
+  fileCandidates.push(`${cardSlug}.svg`);
+  const uniqueFiles = Array.from(new Set(fileCandidates));
+
+  const urls: string[] = [];
+  for (const branch of branches) {
+    for (const dir of dirs) {
+      for (const file of uniqueFiles) {
+        const pathPart = dir ? `${dir}/${file}` : file;
+        urls.push(
+          `https://raw.githubusercontent.com/${requestedRepo}/${branch}/${pathPart}`,
+        );
+        if (urls.length >= MAX_STATIC_FALLBACK_CANDIDATES) {
+          return urls;
+        }
+      }
+    }
+  }
+  return urls;
+}
+
+async function readStaticGitHubFallback({
+  pathname,
+  query,
+  env,
+  fetcher,
+}: {
+  pathname: string;
+  query: Record<string, unknown>;
+  env?: Bindings;
+  fetcher?: typeof fetch;
+}): Promise<{ body: string; contentType: string } | null> {
+  const urls = buildStaticFallbackUrls({ pathname, query, env });
+  const fetchFn = fetcher ?? (typeof fetch === "function" ? fetch : undefined);
+  if (urls.length === 0 || !fetchFn) return null;
+
+  const parsedTimeout = Number(env?.STATIC_FALLBACK_TIMEOUT_MS);
+  const timeoutMs =
+    Number.isFinite(parsedTimeout) && parsedTimeout > 0
+      ? parsedTimeout
+      : DEFAULT_STATIC_FALLBACK_TIMEOUT_MS;
+
+  const controller =
+    typeof AbortController !== "undefined" ? new AbortController() : undefined;
+  const timer = controller
+    ? setTimeout(() => controller.abort(), timeoutMs)
+    : undefined;
+
+  try {
+    const results = await Promise.all(
+      urls.map(async (url) => {
+        try {
+          const res = await fetchFn(url, {
+            signal: controller?.signal,
+            headers: { Accept: "image/svg+xml, text/plain;q=0.9, */*;q=0.8" },
+          });
+          if (!res.ok) return null;
+          const body = await res.text();
+          if (!body || !body.includes("<svg") || isErrorSvgResponse(body)) {
+            return null;
+          }
+          return {
+            body,
+            contentType:
+              res.headers.get("Content-Type") || "image/svg+xml; charset=utf-8",
+          };
+        } catch {
+          return null;
+        }
+      }),
+    );
+
+    return results.find((item) => item !== null) ?? null;
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
 export async function executeWithEdgeCache({
   c,
   pathname,
@@ -499,11 +740,27 @@ export async function executeWithEdgeCache({
         return new Response(degradedBody, { status: 200, headers });
       }
     } catch {
-      // Fall through to error SVG response
+      // Fall through to static fallback / error SVG response
     }
   }
 
-  // 5. No stale backup available: always return HTTP 200 SVG so GitHub Camo renders the card cleanly
+  // 5. Static SVG fallback from GitHub (supports svg-cards, main, master, or custom branches/dirs)
+  const staticFallback = await readStaticGitHubFallback({
+    pathname,
+    query,
+    env: c.env,
+    fetcher: options.fetcher,
+  });
+  if (staticFallback) {
+    return buildClientResponseFromCached(
+      staticFallback.body,
+      staticFallback.contentType,
+      `public, max-age=${FALLBACK_CACHE_SECONDS}, s-maxage=${FALLBACK_CACHE_SECONDS}`,
+      "STATIC-FALLBACK",
+    );
+  }
+
+  // 6. No stale or static backup available: always return HTTP 200 SVG so GitHub Camo renders the card cleanly
   if (liveRes && liveBody) {
     const headers = withSvgHeaders(liveRes.headers);
     headers.set("X-Cache", "ERROR");

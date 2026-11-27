@@ -48,6 +48,21 @@ export const CommonCardParams = {
     description: "Custom title for the card",
     example: "My Custom Stats",
   }),
+  fallback_repo: z.string().optional().openapi({
+    description:
+      "GitHub repository ('owner/repo') for static SVG fallback on upstream cold-miss failure",
+    example: "machfudn/machfudn",
+  }),
+  fallback_branch: z.string().optional().openapi({
+    description:
+      "Git branch name for static SVG fallback (e.g. svg-cards, main, master, output)",
+    example: "svg-cards",
+  }),
+  fallback_dir: z.string().optional().openapi({
+    description:
+      "Directory inside fallback branch containing SVGs (e.g. profile-cards, assets, or '.' for root)",
+    example: "profile-cards",
+  }),
 };
 
 export const StatsQuerySchema = z.object({

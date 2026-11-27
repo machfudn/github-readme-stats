@@ -11,6 +11,10 @@ export type Bindings = {
   README_LOCALE?: string;
   README_INCLUDE_ALL_COMMITS?: string;
   README_LANGS_COUNT?: string;
+  STATIC_FALLBACK_REPO?: string;
+  STATIC_FALLBACK_BRANCHES?: string;
+  STATIC_FALLBACK_DIR?: string;
+  STATIC_FALLBACK_TIMEOUT_MS?: string;
   STATS_CACHE?: KVNamespace;
   [key: `PAT_${number}`]: string | undefined;
 };
