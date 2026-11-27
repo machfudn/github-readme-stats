@@ -366,6 +366,212 @@ You can run and test the complete Cloudflare Pages Functions app locally using W
 | `GIST_WHITELIST` | No (Variable) | *None* | Comma-separated list of allowed Gist IDs. |
 | `EXCLUDE_REPO` | No (Variable) | *None* | Comma-separated list of repository names to hide from all cards. |
 | `FETCH_MULTI_PAGE_STARS` | No (Variable) | `false` | Enable multi-page GraphQL star fetching for users with >100 repos. |
+| `HTTP_TIMEOUT_MS` | No (Variable) | `5500` | Upstream GitHub / WakaTime HTTP request timeout in milliseconds (keeps responses below GitHub Camo proxy timeout). |
+| `STATS_CACHE` | No (KV Binding) | *None* | Optional Cloudflare KV Namespace binding for persistent global L2 SVG stale-fallback across edge locations. |
+
+---
+
+## Reliability, Caching & Troubleshooting Broken Images
+
+GitHub renders README images through its **Camo proxy** (`camo.githubusercontent.com`), which enforces a strict request timeout (~4–10 seconds) and rejects any non-`200` HTTP status as a broken image icon. This repository includes several safeguards to prevent intermittent load failures:
+
+1. **Two-Layer Multi-User SVG Cache**:
+   - **L1 Edge Cache (`caches.default`)**: Automatically enabled on Cloudflare Pages/Workers per unique normalized URL (`endpoint + username + params`). Serves fresh hits in `<10ms` and revalidates expired entries in the background (`stale-while-revalidate`).
+   - **L2 Persistent KV Backup (`STATS_CACHE`)**: Optionally bind a Cloudflare KV Namespace named `STATS_CACHE` in Cloudflare Pages settings (or `wrangler.toml`) so the last valid SVG for every user is preserved globally across edge locations if GitHub API is temporarily slow or rate-limited.
+   - **Stale & Cold-Miss Fallback**: When `include_all_commits=true` hits GitHub's strict `/search/commits` rate limit (30 req/min), the server prioritizes returning the last valid stale SVG (with `max-age=300`) so your lifetime commit count stays intact; only on a first-ever cold miss does it temporarily fall back to yearly commits without overwriting valid cache.
+
+2. **Recommended Production Setup**:
+   - Add **multiple tokens** (`PAT_1`, `PAT_2`, ...) as Cloudflare Encrypted Secrets for round-robin rotation.
+   - Ensure **Cloudflare Access / Preview Deployment Protection** is disabled on your production URL so GitHub Camo can fetch cards anonymously.
+   - Verify token health anytime via:
+     - `/api/status/up` — operational status (`true`/`false`)
+     - `/api/status/pat-info` — remaining quota per PAT
+     - `/health` — service readiness
+
+3. **Optional: Save Static SVGs in Your Own Profile Repo (GitHub Actions)**:
+   If you want zero runtime dependency when visitors open your GitHub profile, users can save pre-rendered `.svg` files inside **their own profile repository** (`<username>/<username>`) by fetching from your deployed Worker/Pages URL (`<your-worker-url>`, e.g. `https://<your-worker>.workers.dev` or `https://<your-project>.pages.dev`).
+
+   **How the update trigger works:**
+   - **`schedule` (`cron`)**: Runs automatically (e.g., every 6 hours `0 */6 * * *` or once a day `0 0 * * *`) to overwrite the `.svg` files with fresh stats, even when your coding commits happen in *other* repositories.
+   - **`workflow_dispatch`**: Adds a manual **"Run workflow"** button in the GitHub **Actions** tab so you can refresh immediately anytime.
+   - **`push` (optional)**: Only trigger on changes to the workflow itself (`paths: [".github/workflows/**"]`) so bot commits never cause an infinite loop.
+
+   #### Option A: Save Inside the Default Branch (`main` / `master`)
+   Overwrites `./profile-cards/*.svg` directly on the default branch whenever stats change:
+
+   ```yaml
+   name: Update Profile Stats SVGs (Default Branch)
+   on:
+     schedule:
+       - cron: "0 */6 * * *" # Every 6 hours (use "0 0 * * *" for once daily)
+     workflow_dispatch:
+     push:
+       branches: [main]
+       paths:
+         - ".github/workflows/**"
+   permissions:
+     contents: write
+   jobs:
+     update-cards:
+       runs-on: ubuntu-latest
+       steps:
+         - uses: actions/checkout@v4
+         - name: Fetch and overwrite SVG cards
+           run: |
+             mkdir -p profile-cards
+             curl -fsSL "https://<your-worker-url>/api?username=${{ github.repository_owner }}&show_icons=true&theme=transparent&include_all_commits=true" -o profile-cards/stats.svg
+             curl -fsSL "https://<your-worker-url>/api/top-langs?username=${{ github.repository_owner }}&layout=compact&langs_count=8&theme=transparent" -o profile-cards/top-langs.svg
+             curl -fsSL "https://<your-worker-url>/api/streak?username=${{ github.repository_owner }}&theme=transparent" -o profile-cards/streak.svg
+         - name: Commit updated SVGs
+           run: |
+             git config user.name "github-actions[bot]"
+             git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+             git add profile-cards/*.svg
+             if ! git diff --cached --quiet; then
+               git commit -m "chore: update profile stats SVGs"
+               git push
+             fi
+   ```
+
+   Embed in the user's `README.md`:
+
+   ```md
+   ![GitHub Stats](./profile-cards/stats.svg)
+   ![Top Languages](./profile-cards/top-langs.svg)
+   ![GitHub Streak](./profile-cards/streak.svg)
+   ```
+
+   #### Option B: Save to a Dedicated External Branch (`svg-cards`, Outside `main`)
+   Keeps your `main` commit history completely clean by storing and overwriting SVGs on a separate `svg-cards` branch (workflow YAML still lives on `main` so GitHub Actions schedules run):
+
+   ```yaml
+   name: Update Profile Stats SVGs (Dedicated Branch)
+   on:
+     schedule:
+       - cron: "0 */6 * * *" # Every 6 hours (use "0 0 * * *" for once daily)
+     workflow_dispatch:
+     push:
+       branches: [main]
+       paths:
+         - ".github/workflows/**"
+   permissions:
+     contents: write
+   jobs:
+     update-cards:
+       runs-on: ubuntu-latest
+       steps:
+         - uses: actions/checkout@v4
+         - name: Checkout or initialize 'svg-cards' branch
+           run: |
+             git config user.name "github-actions[bot]"
+             git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+             if git fetch origin svg-cards:svg-cards >/dev/null 2>&1; then
+               git checkout svg-cards
+             else
+               git checkout --orphan svg-cards
+               git rm -rf --cached . >/dev/null 2>&1 || true
+             fi
+         - name: Fetch latest SVGs with if/else safety guard
+           run: |
+             mkdir -p profile-cards
+             fetch_svg() {
+               local url="$1"
+               local dest="$2"
+               local tmp="${dest}.tmp"
+               if curl -fsSL "$url" -o "$tmp" \
+                 && grep -q "<svg" "$tmp" \
+                 && ! grep -q "Something went wrong!" "$tmp"; then
+                 mv "$tmp" "$dest"
+               else
+                 rm -f "$tmp"
+                 echo "Keeping previous healthy $dest"
+               fi
+             }
+             fetch_svg "https://<your-worker-url>/api?username=${{ github.repository_owner }}&show_icons=true&theme=transparent&include_all_commits=true" "profile-cards/stats.svg"
+             fetch_svg "https://<your-worker-url>/api/top-langs?username=${{ github.repository_owner }}&layout=compact&langs_count=8&theme=transparent" "profile-cards/top-langs.svg"
+             fetch_svg "https://<your-worker-url>/api/streak?username=${{ github.repository_owner }}&theme=transparent" "profile-cards/streak.svg"
+         - name: Overwrite 'svg-cards' branch when changed
+           run: |
+             git add -f profile-cards/*.svg
+             if ! git diff --cached --quiet; then
+               git commit -m "chore: update profile stats SVGs"
+               git push origin svg-cards
+             fi
+   ```
+
+   Embed in the user's `README.md` (works in the same repo or across any other repository):
+
+   ```md
+   ![GitHub Stats](https://raw.githubusercontent.com/<username>/<repo>/svg-cards/profile-cards/stats.svg)
+   ![Top Languages](https://raw.githubusercontent.com/<username>/<repo>/svg-cards/profile-cards/top-langs.svg)
+   ![GitHub Streak](https://raw.githubusercontent.com/<username>/<repo>/svg-cards/profile-cards/streak.svg)
+   ```
+
+### Safe `if / else` Fallback Guard (Why Not `<img onerror>`?)
+
+GitHub's Markdown sanitizer and Camo image proxy strip `<script>`, `onerror="..."`, and `<object>` tags, so client-side `if / else` inside `README.md` (`<img src="live" onerror="this.src='static.svg'">`) is not supported by GitHub.
+
+Instead, use the `if / else` guard in **both** places where it actually executes:
+
+1. **Runtime `if / else` (Dynamic Worker URLs)**:
+   - **IF** GitHub API succeeds $\rightarrow$ Worker returns fresh stats and updates L1 (`caches.default`) + L2 (`STATS_CACHE` KV).
+   - **ELSE** (timeout or rate limit) $\rightarrow$ Worker serves the last healthy SVG from `STATS_CACHE` KV / stale cache (`X-Cache: STALE-FALLBACK`).
+
+2. **GitHub Actions `if / else` (Static `.svg` Files in Option A & B)**:
+   Because card endpoints return HTTP `200` even for error SVGs (so Camo doesn't show a broken icon), `curl -fsSL` alone is not enough. Always validate into a temporary file first:
+
+   ```bash
+   fetch_svg() {
+     local url="$1"
+     local dest="$2"
+     local tmp="${dest}.tmp"
+
+     # IF Worker returns a valid non-error SVG -> overwrite existing file
+     if curl -fsSL "$url" -o "$tmp" \
+       && grep -q "<svg" "$tmp" \
+       && ! grep -q "Something went wrong!" "$tmp"; then
+       mv "$tmp" "$dest"
+     # ELSE -> discard temp file and keep the previous healthy SVG on disk
+     else
+       rm -f "$tmp"
+       echo "Fallback: kept existing healthy $dest"
+     fi
+   }
+   ```
+
+   You can drop this same `fetch_svg` helper into **Option A (Default Branch)** as well so a transient upstream error never overwrites your working `profile-cards/*.svg` files.
+
+   ### Dual-Theme `<picture>` Cards (Dark & Light Mode)
+
+   If you embed cards using `<picture>` for GitHub dark/light theme switching (for example `theme=react` for dark and `theme=default` for light), both variants are cached independently on your Worker (`/api`, `/api/top-langs/`, `/api/streak?user=...`):
+
+   ```html
+   <p align="center">
+     <a href="https://github.com/<username>">
+       <picture>
+         <source
+           media="(prefers-color-scheme: dark)"
+           srcset="
+             https://<your-worker-url>/api?username=<username>&show_icons=true&theme=react&include_all_commits=true
+           "
+         />
+         <source
+           media="(prefers-color-scheme: light)"
+           srcset="
+             https://<your-worker-url>/api?username=<username>&show_icons=true&theme=default&include_all_commits=true
+           "
+         />
+         <img
+           height="160"
+           src="https://<your-worker-url>/api?username=<username>&show_icons=true&theme=default&include_all_commits=true"
+           alt="GitHub Stats"
+         />
+       </picture>
+     </a>
+   </p>
+   ```
+
+   If using **Option A or B** (static `.svg` files via GitHub Actions), fetch and save each theme variant separately (for example `stats-dark.svg` with `theme=react` and `stats-light.svg` with `theme=default`) and point `<source>` / `<img>` to those static paths.
 
 ---
 
