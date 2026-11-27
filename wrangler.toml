@@ -14,3 +14,8 @@ README_THEME = "transparent"
 README_LOCALE = "en"
 README_INCLUDE_ALL_COMMITS = "true"
 README_LANGS_COUNT = "8"
+
+# Persistent L2 SVG cache across Cloudflare edge locations (recommended for multi-user instances).
+[[kv_namespaces]]
+binding = "STATS_CACHE"
+id = "89de19228413417e9feb1d939ac2b88e"
