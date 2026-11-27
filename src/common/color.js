@@ -83,7 +83,10 @@ const getCardColors = ({
   theme,
 }) => {
   const defaultTheme = themes["default"];
-  const isThemeProvided = theme !== null && theme !== undefined;
+  const isThemeProvided =
+    typeof theme === "string" &&
+    theme.length > 0 &&
+    Object.prototype.hasOwnProperty.call(themes, theme);
 
   // @ts-ignore
   const selectedTheme = isThemeProvided ? themes[theme] : defaultTheme;
