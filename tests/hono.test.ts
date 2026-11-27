@@ -17,7 +17,11 @@ delete process.env.WHITELIST;
 // Dynamic import required so env vars are deleted before app/envs module initialization
 const { app } = await import("../functions/app.ts");
 const { handleApi } = await import("../functions/adapter.ts");
-const { executeWithEdgeCache } = await import("../functions/edge-cache.ts");
+const {
+  executeWithEdgeCache,
+  buildStaticFallbackUrls,
+  buildNormalizedCacheQuery,
+} = await import("../functions/edge-cache.ts");
 test("GET /ui returns Swagger UI HTML", async () => {
   const res = await app.request("/ui");
   assert.equal(res.status, 200);
@@ -747,4 +751,136 @@ test("executeWithEdgeCache isolates dual-theme <picture> variants and trailing-s
   });
   assert.equal(hitRes.headers.get("X-Cache"), "HIT");
   assert.equal(await hitRes.text(), "<svg>top-langs-react</svg>");
+});
+
+test("buildStaticFallbackUrls supports default branches (main/master), custom external branches, custom/root dirs, and blocks traversal", () => {
+  const defaultUrls = buildStaticFallbackUrls({
+    pathname: "/api/streak",
+    query: { username: "machfudn", theme: "react" },
+  });
+  assert.equal(
+    defaultUrls[0],
+    "https://raw.githubusercontent.com/machfudn/machfudn/svg-cards/profile-cards/streak-react.svg",
+  );
+  assert.ok(
+    defaultUrls.includes(
+      "https://raw.githubusercontent.com/machfudn/machfudn/svg-cards/profile-cards/streak-dark.svg",
+    ),
+  );
+  assert.ok(
+    defaultUrls.includes(
+      "https://raw.githubusercontent.com/machfudn/machfudn/main/profile-cards/streak-dark.svg",
+    ),
+  );
+  assert.ok(
+    defaultUrls.includes(
+      "https://raw.githubusercontent.com/machfudn/machfudn/master/profile-cards/streak-dark.svg",
+    ),
+  );
+
+  const customBranchAndRootDir = buildStaticFallbackUrls({
+    pathname: "/api",
+    query: {
+      username: "octocat",
+      theme: "default",
+      fallback_repo: "octocat/profile-stats",
+      fallback_branch: "output",
+      fallback_dir: ".",
+    },
+  });
+  assert.deepEqual(customBranchAndRootDir, [
+    "https://raw.githubusercontent.com/octocat/profile-stats/output/stats-default.svg",
+    "https://raw.githubusercontent.com/octocat/profile-stats/output/stats-light.svg",
+    "https://raw.githubusercontent.com/octocat/profile-stats/output/stats.svg",
+  ]);
+
+  // Rejects path traversal and invalid repo names
+  assert.deepEqual(
+    buildStaticFallbackUrls({
+      pathname: "/api",
+      query: {
+        username: "octocat",
+        fallback_branch: "../secrets",
+      },
+    }),
+    [],
+  );
+  assert.deepEqual(
+    buildStaticFallbackUrls({
+      pathname: "/api",
+      query: {
+        username: "octocat",
+        fallback_repo: "badrepo",
+      },
+    }),
+    [],
+  );
+
+  // Cache keys ignore fallback_* parameters
+  assert.equal(
+    buildNormalizedCacheQuery({
+      username: "machfudn",
+      theme: "react",
+      fallback_branch: "output",
+      fallback_dir: "assets",
+    }),
+    "theme=react&username=machfudn",
+  );
+});
+
+test("executeWithEdgeCache serves STATIC-FALLBACK from default or external branch on cold-miss failure and skips error SVGs", async () => {
+  const ctx = {
+    env: {
+      STATIC_FALLBACK_BRANCHES: "svg-cards,main,master",
+      STATIC_FALLBACK_DIR: "profile-cards",
+    },
+  } as unknown as Context<any>;
+
+  const requestedUrls: string[] = [];
+  const mockFetch = (async (input: RequestInfo | URL) => {
+    const url = String(input);
+    requestedUrls.push(url);
+    if (url.includes("/svg-cards/")) {
+      return new Response(
+        '<svg><text>Something went wrong!</text><text data-testid="message">rate limit</text></svg>',
+        { status: 200, headers: { "Content-Type": "image/svg+xml" } },
+      );
+    }
+    if (url.endsWith("/main/profile-cards/streak-dark.svg")) {
+      return new Response("<svg>healthy-main-streak-dark</svg>", {
+        status: 200,
+        headers: { "Content-Type": "image/svg+xml" },
+      });
+    }
+    return new Response("Not Found", { status: 404 });
+  }) as typeof fetch;
+
+  const res = await executeWithEdgeCache({
+    c: ctx,
+    pathname: "/api/streak",
+    query: { username: "machfudn", theme: "react" },
+    runHandler: async () => {
+      throw new Error("GitHub API unreachable");
+    },
+    options: {
+      cache: null,
+      kv: undefined,
+      fetcher: mockFetch,
+    },
+  });
+
+  assert.equal(res.status, 200);
+  assert.equal(res.headers.get("X-Cache"), "STATIC-FALLBACK");
+  assert.match(res.headers.get("Cache-Control") || "", /max-age=300/);
+  assert.equal(await res.text(), "<svg>healthy-main-streak-dark</svg>");
+  assert.ok(
+    requestedUrls.some((u) =>
+      u.includes("/svg-cards/profile-cards/streak-dark.svg"),
+    ),
+  );
+  assert.ok(
+    requestedUrls.some((u) =>
+      u.includes("/main/profile-cards/streak-dark.svg"),
+    ),
+  );
 });
